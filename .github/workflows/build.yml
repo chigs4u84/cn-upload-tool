@@ -1,0 +1,24 @@
+name: Build Windows EXE
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install openpyxl==3.1.5 pyinstaller
+      - shell: bash
+        run: echo 'VERSION = "1.0.${{ github.run_number }}"' > version.py
+      - run: pyinstaller --onefile --windowed --name CNUploadTool cn_upload_tool.py
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: CNUploadTool v1.0.${{ github.run_number }}
+          files: dist/CNUploadTool.exe
