@@ -39,7 +39,6 @@ SETTINGS = [
     ("duedate", "Due Date (YYYYMMDD)", TODAY, "Header: DocDueDate"),
     ("taxdate", "Tax Date (YYYYMMDD)", TODAY, "Header: TaxDate"),
     ("doctype", "DocType", "I", "Header"),
-    ("series", "Series", "", "Header"),
     ("utcn", "U_TCN", "", "Header"),
     ("tycdss", "U_IK_TYCDSS", "", "Header"),
     ("origno", "OriginalRefNo", 1, "Header"),
@@ -51,12 +50,12 @@ SETTINGS = [
     ("noinv", "WithoutInventoryMovement", "Y", "Lines"),
     ("qty", "Quantity", 1, "Lines"),
     ("dec", "Price decimals", 2, "Rounding; difference goes to biggest line"),
-    ("wh_ovr", "Warehouse override (blank = from sale)", "", "Header U_WC + Lines WarehouseCode"),
-    ("br_ovr", "Branch ID override (blank = from sale)", "", "Header BPLId"),
+    ("wh_ovr", "Warehouse override (blank = from branch table)", "", "Header U_WC + Lines WarehouseCode"),
+    ("br_ovr", "Branch ID override (blank = from sale)", "", "Header BPLId + Series lookup"),
     ("flag", "Scheme flag in SALE col 'Scheme'", "YES", "Only these sale lines are used"),
 ]
 DATE_KEYS = {"docdate", "duedate", "taxdate", "origdate"}
-REQUIRED = ["scheme", "series", "utcn", "tycdss", "account", "tax_same", "tax_igst"]
+REQUIRED = ["scheme", "utcn", "tycdss", "account", "tax_same", "tax_igst"]
 
 HDR1 = ["DocNum", "DocType", "DocDate", "DocDueDate", "TaxDate", "CardCode", "Comments", "JournalMemo",
         "Series", "U_WC", "U_TCN", "U_IK_TYCDSS", "BPL_IDAssignedToInvoice", "OriginalRefNo", "OriginalRefDate"]
@@ -76,6 +75,7 @@ def settings_path():
 
 def load_settings():
     vals = {k: d for k, _, d, _ in SETTINGS}
+    vals["branches"] = {}
     try:
         with open(settings_path(), encoding="utf-8") as f:
             vals.update(json.load(f))
@@ -127,7 +127,36 @@ def find_sheet(wb, name):
     raise ValueError(f"Input file has no sheet '{name}'.")
 
 
+def read_branch_table(path):
+    """Excel/CSV with columns Branch ID, Series, Default Warehouse ID -> {branch: {series, wh}}."""
+    if path.lower().endswith(".csv"):
+        import csv
+        with open(path, encoding="utf-8-sig") as f:
+            rows = [r for r in csv.reader(f)]
+    else:
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        rows = [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)]
+        wb.close()
+    rows = [r for r in rows if r and any(c not in (None, "") for c in r)]
+    hdr = rows[0]
+    cB = col_index(hdr, "Branch ID", "branch table")
+    cS = col_index(hdr, "Series", "branch table")
+    cW = col_index(hdr, "Default Warehouse ID", "branch table")
+    out = {}
+    for r in rows[1:]:
+        b = typed(r[cB]) if cB < len(r) and r[cB] is not None else ""
+        if b == "":
+            continue
+        out[str(b)] = {"series": typed(r[cS]), "wh": str(r[cW] or "").strip()}
+    if not out:
+        raise ValueError("Branch table has no rows.")
+    return out
+
+
 def generate(path, cfg, log):
+    branch_tbl = {str(k): v for k, v in (cfg.pop("branches", None) or {}).items()}
+    if not branch_tbl:
+        raise ValueError("Branch table is empty - use 'Import settings...' or 'Import branch table...'.")
     cfg = {k: typed(v) for k, v in cfg.items()}
     missing = [lbl for k, lbl, _, _ in SETTINGS if k in REQUIRED and str(cfg.get(k, "")).strip() == ""]
     if missing:
@@ -205,7 +234,7 @@ def generate(path, cfg, log):
     for pc in order:
         cn = cn_amt[pc]
         if pc not in items:
-            log_rows.append(["", pc, names[pc], cn, "", "", "", 0, 0, "SKIPPED - no scheme sale lines"])
+            log_rows.append(["", pc, names[pc], cn, "", "", "", "", 0, 0, "SKIPPED - no scheme sale lines"])
             continue
         bd = branches[pc]
         best = max(bd, key=bd.get)
@@ -213,22 +242,28 @@ def generate(path, cfg, log):
         pos = sorted(((k, v) for k, v in items[pc].items() if v > 0.0001), key=lambda x: x[0].lower())
         tot = sum(v for _, v in pos)
         if not pos or tot <= 0:
-            log_rows.append(["", pc, names[pc], cn, "", "", "", 0, 0, "SKIPPED - net scheme sale zero/negative"])
+            log_rows.append(["", pc, names[pc], cn, "", "", "", "", 0, 0, "SKIPPED - net scheme sale zero/negative"])
             continue
         prices = [round(cn * v / tot, dec) for _, v in pos]
         big = max(range(len(pos)), key=lambda i: pos[i][1])
         prices[big] = round(prices[big] + cn - sum(prices), dec)
 
-        wh = str(cfg["wh_ovr"]).strip() or wh_of[(pc, best)]
         bpl = typed(cfg["br_ovr"]) if str(cfg["br_ovr"]).strip() else typed(best)
+        bt = branch_tbl.get(str(bpl))
+        if bt is None:
+            log_rows.append(["", pc, names[pc], cn, bpl, "", "", "", 0, 0,
+                             f"SKIPPED - branch {bpl} not in branch table"])
+            continue
+        series = bt["series"]
+        wh = str(cfg["wh_ovr"]).strip() or bt["wh"]
         tax = cfg["tax_igst"] if (pc, best) in igst else cfg["tax_same"]
 
         hdr_rows.append([doc, cfg["doctype"], cfg["docdate"], cfg["duedate"], cfg["taxdate"], pc,
-                         cfg["scheme"], cfg["scheme"], cfg["series"], wh, cfg["utcn"], cfg["tycdss"],
+                         cfg["scheme"], cfg["scheme"], series, wh, cfg["utcn"], cfg["tycdss"],
                          bpl, cfg["origno"], cfg["origdate"]])
         for j, ((code, _), p) in enumerate(zip(pos, prices)):
             line_rows.append([doc, j, code, cfg["qty"], p, wh, cfg["account"], tax, cfg["noinv"]])
-        log_rows.append([doc, pc, names[pc], cn, bpl, wh, tax, len(pos), round(sum(prices), dec), note])
+        log_rows.append([doc, pc, names[pc], cn, bpl, series, wh, tax, len(pos), round(sum(prices), dec), note])
         doc += 1
 
     # ---- write ----
@@ -239,13 +274,13 @@ def generate(path, cfg, log):
     f_g = os.path.join(out_dir, f"CN_Log_{stamp}.xlsx")
     write_xlsx(f_h, [HDR1, HDR2], hdr_rows, text_cols={6})
     write_xlsx(f_l, [LIN1, LIN2], line_rows, text_cols={3})
-    write_xlsx(f_g, [["DocNum", "Party Code", "Party Name", "CN Amount", "Branch", "Warehouse", "TaxCode",
+    write_xlsx(f_g, [["DocNum", "Party Code", "Party Name", "CN Amount", "Branch", "Series", "Warehouse", "TaxCode",
                       "Items", "Lines Total", "Note"]], log_rows, text_cols={2})
 
     ndoc = len(hdr_rows)
-    skipped = sum(1 for r in log_rows if str(r[9]).startswith("SKIPPED"))
-    multi = sum(1 for r in log_rows if str(r[9]).startswith("Billed"))
-    total = sum(r[8] for r in log_rows if r[0] != "")
+    skipped = sum(1 for r in log_rows if str(r[10]).startswith("SKIPPED"))
+    multi = sum(1 for r in log_rows if str(r[10]).startswith("Billed"))
+    total = sum(r[9] for r in log_rows if r[0] != "")
     log(f"Created {ndoc} CN documents, {len(line_rows):,} lines, total {total:,.2f}")
     if skipped:
         log(f"WARNING: {skipped} parties skipped - see Log file")
@@ -317,6 +352,7 @@ class App:
         root.geometry("820x700")
         self.vals = load_settings()
         self.vars = {}
+        self.branches = dict(self.vals.get("branches") or {})
 
         top = ttk.Frame(root, padding=10)
         top.pack(fill="x")
@@ -333,6 +369,13 @@ class App:
             self.vars[k] = v
             ttk.Entry(box, textvariable=v, width=40).grid(row=i, column=1, sticky="w", padx=5)
             ttk.Label(box, text=used, foreground="#666").grid(row=i, column=2, sticky="w")
+
+        brf = ttk.Frame(root, padding=(10, 5))
+        brf.pack(fill="x")
+        self.br_lbl = ttk.Label(brf, text="")
+        self.br_lbl.pack(side="left")
+        ttk.Button(brf, text="Import branch table...", command=self.import_branches).pack(side="left", padx=8)
+        self.refresh_br_lbl()
 
         btns = ttk.Frame(root, padding=10)
         btns.pack(fill="x")
@@ -368,6 +411,29 @@ class App:
             messagebox.showerror(APP_NAME, f"Auto-update failed ({e}).\nDownload manually from the page that will open.")
             webbrowser.open(page)
 
+    def all_settings(self):
+        d = {k: v.get() for k, v in self.vars.items()}
+        d["branches"] = self.branches
+        return d
+
+    def refresh_br_lbl(self):
+        n = len(self.branches)
+        self.br_lbl.config(text=f"Branch table (Branch ID -> Series, Warehouse): {n} branches loaded"
+                           if n else "Branch table: NOT LOADED - import it", foreground="#000" if n else "#c00")
+
+    def import_branches(self):
+        f = filedialog.askopenfilename(title="Branch table (Branch ID, Series, Default Warehouse ID)",
+                                       filetypes=[("Excel / CSV", "*.xlsx *.xlsm *.csv")])
+        if not f:
+            return
+        try:
+            self.branches = read_branch_table(f)
+            save_settings(self.all_settings())
+            self.refresh_br_lbl()
+            self.log(f"Branch table imported: {len(self.branches)} branches")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Could not read branch table: {e}")
+
     def import_settings(self):
         f = filedialog.askopenfilename(title="Import settings", filetypes=[("Settings", "*.json")])
         if not f:
@@ -378,7 +444,10 @@ class App:
             for k, v in data.items():
                 if k in self.vars:
                     self.vars[k].set(str(v))
-            save_settings({k: v.get() for k, v in self.vars.items()})
+            if data.get("branches"):
+                self.branches = {str(k): v for k, v in data["branches"].items()}
+                self.refresh_br_lbl()
+            save_settings(self.all_settings())
             self.log("Settings imported from " + f)
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Could not read settings file: {e}")
@@ -388,7 +457,7 @@ class App:
                                          filetypes=[("Settings", "*.json")], initialfile="cn_settings.json")
         if f:
             with open(f, "w", encoding="utf-8") as fh:
-                json.dump({k: v.get() for k, v in self.vars.items()}, fh, indent=2)
+                json.dump(self.all_settings(), fh, indent=2)
             self.log("Settings exported to " + f)
 
     def browse(self):
@@ -415,7 +484,7 @@ class App:
         if not path or not os.path.isfile(path):
             messagebox.showwarning(APP_NAME, "Select the input Excel file first.")
             return
-        cfg = {k: v.get() for k, v in self.vars.items()}
+        cfg = self.all_settings()
         try:
             save_settings(cfg)
         except Exception:
@@ -423,7 +492,7 @@ class App:
         self.out.delete("1.0", END)
         self.root.config(cursor="watch")
         try:
-            f_h, f_l, f_g, n = generate(path, cfg, self.log)
+            f_h, f_l, f_g, n = generate(path, dict(cfg), self.log)
             messagebox.showinfo(APP_NAME, f"{n} CN documents created.\n\nFiles saved next to the input file.")
             if sys.platform.startswith("win"):
                 os.startfile(os.path.dirname(f_h))
